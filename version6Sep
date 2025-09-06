@@ -1,84 +1,178 @@
-# Step 1: Install & Import Libraries
-!pip install kaggle opencv-python scikit-image scikit-learn tensorflow matplotlib --quiet
+# === Step 0: (optional) install dependencies (use in notebook) ===
+# In a script you may prefer to install beforehand in your environment.
+# Uncomment if running in a Jupyter/Colab cell:
+# !pip install kagglehub kaggle opencv-python scikit-image scikit-learn tensorflow matplotlib --quiet
 
+# === Step 1: Imports ===
 import os
+import sys
+import zipfile
+import glob
+import subprocess
+import shutil
 import cv2
 import numpy as np
-import matplotlib.pyplot as plt
+from skimage.feature import hog
 from sklearn.model_selection import train_test_split
 from sklearn.svm import SVC
 from sklearn.metrics import classification_report, accuracy_score
-from skimage.feature import hog
+from sklearn.preprocessing import LabelEncoder
 import tensorflow as tf
 from tensorflow.keras import layers, models
+from tensorflow.keras.utils import to_categorical
 
-# Step 2: Download Dataset from Kaggle
-!kaggle datasets download -d riotulab/saudi-license-plate-characters -p ./data
-!unzip -q ./data/saudi-license-plate-characters.zip -d ./data/saudi_dataset
+# === Step 2: Download dataset (try kagglehub first, fallback to kaggle CLI) ===
+DATASET_SLUG = "riotulab/saudi-license-plate-characters"
+DOWNLOAD_DIR = "./data"
+EXTRACT_DIR = os.path.join(DOWNLOAD_DIR, "saudi_dataset")
 
-# Step 3: Load Images & Labels
-data_dir = "./data/saudi_dataset"
-images, labels = [], []
+def download_with_kagglehub(slug):
+    try:
+        import kagglehub
+    except Exception as e:
+        return None, f"kagglehub import failed: {e}"
+    try:
+        # kagglehub.dataset_download typically returns a file path (zip or folder)
+        path = kagglehub.dataset_download(slug)
+        return path, None
+    except Exception as e:
+        return None, f"kagglehub download failed: {e}"
 
-for root, dirs, files in os.walk(data_dir):
-    for file in files:
-        if file.endswith((".jpg", ".png", ".jpeg")):
-            path = os.path.join(root, file)
-            label = os.path.basename(root)  # Folder name as label
-            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-            img = cv2.resize(img, (32, 32))
+def download_with_kaggle_cli(slug, dest=DOWNLOAD_DIR):
+    # Uses kaggle CLI. Make sure `kaggle` is authenticated and available in PATH.
+    try:
+        os.makedirs(dest, exist_ok=True)
+        # --unzip flag will extract automatically if supported
+        cmd = ["kaggle", "datasets", "download", "-d", slug, "-p", dest, "--unzip"]
+        subprocess.check_call(cmd)
+        return dest, None
+    except Exception as e:
+        return None, f"kaggle CLI download failed: {e}"
+
+# Try kagglehub
+print("Downloading dataset:", DATASET_SLUG)
+path, err = download_with_kagglehub(DATASET_SLUG)
+if err:
+    print("kagglehub failed or not available:", err)
+    print("Falling back to kaggle CLI (requires `kaggle` tool and authentication)...")
+    path, err = download_with_kaggle_cli(DATASET_SLUG, DOWNLOAD_DIR)
+    if err:
+        raise RuntimeError("Both kagglehub and kaggle CLI failed. Fix auth/installation. Last error: " + str(err))
+
+# Normalize path -> if returned path is a zip file, extract it to EXTRACT_DIR
+if path is None:
+    raise RuntimeError("Download did not return a path.")
+if os.path.isfile(path) and path.lower().endswith(".zip"):
+    print("Downloaded zip:", path)
+    os.makedirs(EXTRACT_DIR, exist_ok=True)
+    with zipfile.ZipFile(path, 'r') as z:
+        z.extractall(EXTRACT_DIR)
+    data_root = EXTRACT_DIR
+elif os.path.isdir(path):
+    # If kagglehub returned a folder or kaggle CLI used --unzip to extract into DOWNLOAD_DIR
+    # try to locate dataset root (a folder that contains images or annotations)
+    # If path is the base download dir, set data_root to EXTRACT_DIR if exists, else path.
+    if os.path.isdir(EXTRACT_DIR) and len(os.listdir(EXTRACT_DIR))>0:
+        data_root = EXTRACT_DIR
+    else:
+        data_root = path
+else:
+    # fallback: maybe files were unzipped under DOWNLOAD_DIR
+    if os.path.isdir(EXTRACT_DIR) and len(os.listdir(EXTRACT_DIR))>0:
+        data_root = EXTRACT_DIR
+    else:
+        raise RuntimeError(f"Unexpected download result: {path}")
+
+print("Data root:", data_root)
+
+# === Step 3: Load images and labels (simple folder-based label extraction) ===
+images = []
+labels = []
+
+# NOTE: many datasets store images in folders by class, but some store a single folder + annotation file.
+# This loader assumes images are inside subfolders and uses the subfolder name as label.
+# If your dataset has annotations (CSV / XML), adapt the loader to parse those files.
+for root, dirs, files in os.walk(data_root):
+    for fname in files:
+        if fname.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
+            fpath = os.path.join(root, fname)
+            # label = immediate parent folder name (change if dataset labels live elsewhere)
+            label = os.path.basename(os.path.dirname(fpath))
+            # load as grayscale
+            img = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                continue
+            # resize to 32x32 for both HOG and CNN branches
+            img = cv2.resize(img, (32, 32), interpolation=cv2.INTER_AREA)
             images.append(img)
             labels.append(label)
 
 images = np.array(images)
 labels = np.array(labels)
+print("Loaded images:", images.shape, "labels:", labels.shape)
 
-print("Dataset loaded:", images.shape, len(labels))
+if len(images) == 0:
+    raise RuntimeError("No images found — check data_root and dataset structure.")
 
-# Step 4: Split Dataset
-X_train, X_test, y_train, y_test = train_test_split(images, labels, test_size=0.2, random_state=42)
+# === Step 4: Train/test split ===
+X_train, X_test, y_train, y_test = train_test_split(images, labels, test_size=0.2, random_state=42, stratify=labels)
 
-# Step 5: HOG + SVM Pipeline
-hog_features_train = [hog(img, pixels_per_cell=(8,8), cells_per_block=(2,2), feature_vector=True) for img in X_train]
-hog_features_test  = [hog(img, pixels_per_cell=(8,8), cells_per_block=(2,2), feature_vector=True) for img in X_test]
+# === Step 5: HOG features + SVM classifier ===
+print("\nExtracting HOG features (train)...")
+hog_features_train = [hog(img,
+                          orientations=9,
+                          pixels_per_cell=(8,8),
+                          cells_per_block=(2,2),
+                          visualize=False,
+                          feature_vector=True) for img in X_train]
+hog_features_test = [hog(img,
+                         orientations=9,
+                         pixels_per_cell=(8,8),
+                         cells_per_block=(2,2),
+                         visualize=False,
+                         feature_vector=True) for img in X_test]
 
-svm = SVC(kernel='linear')
+hog_features_train = np.array(hog_features_train)
+hog_features_test = np.array(hog_features_test)
+
+print("HOG feature shapes:", hog_features_train.shape, hog_features_test.shape)
+
+svm = SVC(kernel='linear', probability=False, random_state=42)
 svm.fit(hog_features_train, y_train)
-y_pred = svm.predict(hog_features_test)
+y_pred_svm = svm.predict(hog_features_test)
 
 print("\n🔹 HOG + SVM Results:")
-print("Accuracy:", accuracy_score(y_test, y_pred))
-print(classification_report(y_test, y_pred))
+print("Accuracy:", accuracy_score(y_test, y_pred_svm))
+print(classification_report(y_test, y_pred_svm))
 
-# Step 6: CNN Pipeline
+# === Step 6: Simple CNN (Keras) ===
+# Prepare CNN inputs
 X_train_cnn = X_train.astype("float32") / 255.0
-X_test_cnn  = X_test.astype("float32") / 255.0
-X_train_cnn = np.expand_dims(X_train_cnn, -1)
-X_test_cnn  = np.expand_dims(X_test_cnn, -1)
-
-# Encode labels
-from sklearn.preprocessing import LabelEncoder
-from tensorflow.keras.utils import to_categorical
+X_test_cnn = X_test.astype("float32") / 255.0
+X_train_cnn = np.expand_dims(X_train_cnn, -1)  # shape: (N, 32, 32, 1)
+X_test_cnn = np.expand_dims(X_test_cnn, -1)
 
 le = LabelEncoder()
 y_train_enc = to_categorical(le.fit_transform(y_train))
 y_test_enc = to_categorical(le.transform(y_test))
 
+num_classes = y_train_enc.shape[1]
+
 model = models.Sequential([
     layers.Conv2D(32, (3,3), activation='relu', input_shape=(32,32,1)),
-    layers.MaxPooling2D(2,2),
+    layers.MaxPooling2D((2,2)),
     layers.Conv2D(64, (3,3), activation='relu'),
-    layers.MaxPooling2D(2,2),
+    layers.MaxPooling2D((2,2)),
     layers.Flatten(),
     layers.Dense(128, activation='relu'),
-    layers.Dense(len(le.classes_), activation='softmax')
+    layers.Dense(num_classes, activation='softmax')
 ])
 
 model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
 
-print("\n🔹 Training CNN...")
-model.fit(X_train_cnn, y_train_enc, validation_data=(X_test_cnn, y_test_enc), epochs=5, batch_size=32)
+print("\n🔹 Training CNN (3 epochs)...")
+model.fit(X_train_cnn, y_train_enc, validation_data=(X_test_cnn, y_test_enc), epochs=3, batch_size=32)
 
 print("\n🔹 Evaluating CNN...")
-loss, acc = model.evaluate(X_test_cnn, y_test_enc)
+loss, acc = model.evaluate(X_test_cnn, y_test_enc, verbose=0)
 print("CNN Accuracy:", acc)
