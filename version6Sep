@@ -1,0 +1,84 @@
+# Step 1: Install & Import Libraries
+!pip install kaggle opencv-python scikit-image scikit-learn tensorflow matplotlib --quiet
+
+import os
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.svm import SVC
+from sklearn.metrics import classification_report, accuracy_score
+from skimage.feature import hog
+import tensorflow as tf
+from tensorflow.keras import layers, models
+
+# Step 2: Download Dataset from Kaggle
+!kaggle datasets download -d riotulab/saudi-license-plate-characters -p ./data
+!unzip -q ./data/saudi-license-plate-characters.zip -d ./data/saudi_dataset
+
+# Step 3: Load Images & Labels
+data_dir = "./data/saudi_dataset"
+images, labels = [], []
+
+for root, dirs, files in os.walk(data_dir):
+    for file in files:
+        if file.endswith((".jpg", ".png", ".jpeg")):
+            path = os.path.join(root, file)
+            label = os.path.basename(root)  # Folder name as label
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            img = cv2.resize(img, (32, 32))
+            images.append(img)
+            labels.append(label)
+
+images = np.array(images)
+labels = np.array(labels)
+
+print("Dataset loaded:", images.shape, len(labels))
+
+# Step 4: Split Dataset
+X_train, X_test, y_train, y_test = train_test_split(images, labels, test_size=0.2, random_state=42)
+
+# Step 5: HOG + SVM Pipeline
+hog_features_train = [hog(img, pixels_per_cell=(8,8), cells_per_block=(2,2), feature_vector=True) for img in X_train]
+hog_features_test  = [hog(img, pixels_per_cell=(8,8), cells_per_block=(2,2), feature_vector=True) for img in X_test]
+
+svm = SVC(kernel='linear')
+svm.fit(hog_features_train, y_train)
+y_pred = svm.predict(hog_features_test)
+
+print("\n🔹 HOG + SVM Results:")
+print("Accuracy:", accuracy_score(y_test, y_pred))
+print(classification_report(y_test, y_pred))
+
+# Step 6: CNN Pipeline
+X_train_cnn = X_train.astype("float32") / 255.0
+X_test_cnn  = X_test.astype("float32") / 255.0
+X_train_cnn = np.expand_dims(X_train_cnn, -1)
+X_test_cnn  = np.expand_dims(X_test_cnn, -1)
+
+# Encode labels
+from sklearn.preprocessing import LabelEncoder
+from tensorflow.keras.utils import to_categorical
+
+le = LabelEncoder()
+y_train_enc = to_categorical(le.fit_transform(y_train))
+y_test_enc = to_categorical(le.transform(y_test))
+
+model = models.Sequential([
+    layers.Conv2D(32, (3,3), activation='relu', input_shape=(32,32,1)),
+    layers.MaxPooling2D(2,2),
+    layers.Conv2D(64, (3,3), activation='relu'),
+    layers.MaxPooling2D(2,2),
+    layers.Flatten(),
+    layers.Dense(128, activation='relu'),
+    layers.Dense(len(le.classes_), activation='softmax')
+])
+
+model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
+
+print("\n🔹 Training CNN...")
+model.fit(X_train_cnn, y_train_enc, validation_data=(X_test_cnn, y_test_enc), epochs=5, batch_size=32)
+
+print("\n🔹 Evaluating CNN...")
+loss, acc = model.evaluate(X_test_cnn, y_test_enc)
+print("CNN Accuracy:", acc)
